@@ -1,7 +1,7 @@
 id = "xirf.task-runners"
 name = "Task Runners"
-version = "0.1.0"
-description = "Run configurations for go-task, mise and moon tasks."
+version = "0.2.0"
+description = "Run configurations for go-task, mise, moon, Invoke, Earthly and Mage tasks."
 license = "MIT"
 categories = ["tools"]
 engines.openidea = "^1.24"
@@ -9,14 +9,15 @@ wasm = "dist/plugin.wasm"
 
 [capabilities]
 required = ["project.read", "events", "storage"]
-optional = ["process:task", "process:mise", "process:moon"]
+optional = ["process:task", "process:mise", "process:moon", "process:invoke", "process:earthly", "process:mage"]
 
+# At most 16 marker files.
 [[contributes.runConfigurations]]
 files = [
-  "Taskfile.yml", "taskfile.yml", "Taskfile.yaml", "taskfile.yaml",
-  "Taskfile.dist.yml", "taskfile.dist.yml", "Taskfile.dist.yaml", "taskfile.dist.yaml",
+  "Taskfile.yml", "taskfile.yml", "Taskfile.yaml", "taskfile.yaml", "Taskfile.dist.yml", "Taskfile.dist.yaml",
   "mise.toml", ".mise.toml", "mise/config.toml", ".mise/config.toml",
   ".moon/workspace.yml", ".moon/workspace.yaml",
+  "tasks.py", "Earthfile", "magefile.go",
 ]
 
 [[contributes.commands]]
