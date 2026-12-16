@@ -1,0 +1,21 @@
+[package]
+name = "openidea-task-runners"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# run.refresh-configurations (API 1.24, l0ng-ai/openidea#10189) first ships in this nightly.
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.61-nightly.20261215" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

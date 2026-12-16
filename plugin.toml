@@ -1,0 +1,25 @@
+id = "xirf.task-runners"
+name = "Task Runners"
+version = "0.1.0"
+description = "Run configurations for go-task, mise and moon tasks."
+license = "MIT"
+categories = ["tools"]
+engines.openidea = "^1.24"
+wasm = "dist/plugin.wasm"
+
+[capabilities]
+required = ["project.read", "events", "storage"]
+optional = ["process:task", "process:mise", "process:moon"]
+
+[[contributes.runConfigurations]]
+files = [
+  "Taskfile.yml", "taskfile.yml", "Taskfile.yaml", "taskfile.yaml",
+  "Taskfile.dist.yml", "taskfile.dist.yml", "Taskfile.dist.yaml", "taskfile.dist.yaml",
+  "mise.toml", ".mise.toml", "mise/config.toml", ".mise/config.toml",
+  ".moon/workspace.yml", ".moon/workspace.yaml",
+]
+
+[[contributes.commands]]
+id = "refresh"
+title = "Task Runners: Refresh Tasks"
+category = "Task Runners"
