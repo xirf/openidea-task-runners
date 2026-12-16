@@ -1,4 +1,5 @@
-//! Run configurations and a "tasks detected" prompt for task runners the IDE doesn't detect itself.
+//! Run configurations, gutter run buttons and a "tasks detected" prompt for task
+//! runners the IDE doesn't detect itself.
 //!
 //! The configuration export has 2 s, so it only reads a per-project cache from
 //! storage. Listing tasks happens in events (files changed, a timer on a cache miss,
@@ -6,7 +7,8 @@
 
 use openidea_plugin::{
     Context, Error, Event, Invocation, NotificationAction, NotificationLevel, Plugin,
-    PluginRunConfiguration, Project, RunConfigurations, host, register_plugin,
+    PluginRunConfiguration, Project, RunConfigurations, host, language_features::{Document, GutterAction},
+    language_features::LanguageFeatures, register_plugin,
 };
 use serde_json::Value;
 
@@ -23,6 +25,10 @@ struct Runner {
     run: &'static [&'static str],
     /// The list command's stdout → (task, description).
     parse: fn(&str) -> Vec<(String, String)>,
+    /// Is this file name one of its config files (for gutter buttons)?
+    config: fn(&str) -> bool,
+    /// A config file's text and folder name → (0-based line, task) for gutter buttons.
+    lines: fn(&str, &str) -> Vec<(u32, String)>,
 }
 
 // ponytail: one row per runner; adding a runner is a row here plus its markers and
@@ -37,6 +43,8 @@ const RUNNERS: &[Runner] = &[
         list: &["--list-all", "--json"],
         run: &[],
         parse: |s| json(s, |v| named(v["tasks"].as_array(), "name", "desc")),
+        config: |f| f.to_ascii_lowercase().starts_with("taskfile") && (f.ends_with(".yml") || f.ends_with(".yaml")),
+        lines: |t, _| yaml_children(t, "tasks"),
     },
     Runner {
         id: "mise",
@@ -47,6 +55,8 @@ const RUNNERS: &[Runner] = &[
         list: &["tasks", "ls", "--json"],
         run: &["run"],
         parse: |s| json(s, |v| named(v.as_array(), "name", "description")),
+        config: |f| f.ends_with(".toml") && f.trim_start_matches('.').starts_with("mise") || f == "config.toml",
+        lines: |t, _| toml_tables(t, "tasks"),
     },
     Runner {
         id: "moon",
@@ -70,6 +80,9 @@ const RUNNERS: &[Runner] = &[
                     .collect()
             })
         },
+        config: |f| f == "moon.yml" || f == "moon.yaml",
+        // A project's id defaults to its folder name; `gutter_actions` falls back to a unique `:<task>`.
+        lines: |t, dir| yaml_children(t, "tasks").into_iter().map(|(l, n)| (l, format!("{dir}:{n}"))).collect(),
     },
     Runner {
         id: "invoke",
@@ -80,6 +93,24 @@ const RUNNERS: &[Runner] = &[
         list: &["--list", "--list-format=json"],
         run: &[],
         parse: |s| json(s, |v| invoke_tasks(v, "")),
+        config: |f| f == "tasks.py",
+        // Invoke names `def build_docs` as `build-docs`.
+        lines: |t, _| {
+            let mut out = Vec::new();
+            let mut decorated = false;
+            for (i, line) in t.lines().enumerate() {
+                if line.starts_with("@task") || line.starts_with("@invoke.task") {
+                    decorated = true;
+                } else if let Some(rest) = line.strip_prefix("def ").filter(|_| decorated) {
+                    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                    out.push((i as u32, name.replace('_', "-")));
+                    decorated = false;
+                } else if !line.starts_with('@') && !line.trim().is_empty() {
+                    decorated = false;
+                }
+            }
+            out
+        },
     },
     Runner {
         id: "earthly",
@@ -91,6 +122,17 @@ const RUNNERS: &[Runner] = &[
         run: &[],
         // One `+target` per line.
         parse: |s| s.lines().map(str::trim).filter(|l| l.starts_with('+')).map(|l| (l.to_owned(), String::new())).collect(),
+        config: |f| f == "Earthfile",
+        lines: |t, _| {
+            t.lines()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let name = l.strip_suffix(':')?;
+                    let ok = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+                    ok.then(|| (i as u32, format!("+{name}")))
+                })
+                .collect()
+        },
     },
     Runner {
         id: "mage",
@@ -109,6 +151,18 @@ const RUNNERS: &[Runner] = &[
                 .filter_map(|l| {
                     let (name, desc) = l.trim().split_once(char::is_whitespace).unwrap_or((l.trim(), ""));
                     Some((name.trim_end_matches('*').to_owned(), desc.trim().to_owned()))
+                })
+                .collect()
+        },
+        config: |f| f == "magefile.go",
+        lines: |t, _| {
+            t.lines()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let rest = l.strip_prefix("func ")?;
+                    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                    let exported = name.starts_with(|c: char| c.is_ascii_uppercase());
+                    (exported && rest[name.len()..].starts_with('(')).then(|| (i as u32, name))
                 })
                 .collect()
         },
@@ -136,6 +190,48 @@ fn invoke_tasks(v: &Value, prefix: &str) -> Vec<(String, String)> {
     for c in v["collections"].as_array().into_iter().flatten() {
         let name = c["name"].as_str().unwrap_or_default();
         out.extend(invoke_tasks(c, &format!("{prefix}{name}.")));
+    }
+    out
+}
+
+/// Keys one level below a top-level `section:` in YAML.
+fn yaml_children(text: &str, section: &str) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let (mut inside, mut indent) = (false, None);
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let depth = line.len() - line.trim_start().len();
+        if depth == 0 {
+            inside = line.trim_end() == format!("{section}:");
+            indent = None;
+            continue;
+        }
+        if !inside || *indent.get_or_insert(depth) != depth || line.trim_start().starts_with('-') {
+            continue;
+        }
+        if let Some((key, _)) = line.trim().split_once(':') {
+            out.push((i as u32, key.trim_matches(['"', '\'']).to_owned()));
+        }
+    }
+    out
+}
+
+/// `[section.name]` tables, and `name = …` keys directly under `[section]`, in TOML.
+fn toml_tables(text: &str, section: &str) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let mut in_section = false;
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_section = header == section;
+            if let Some(name) = header.strip_prefix(section).and_then(|n| n.strip_prefix('.')) {
+                out.push((i as u32, name.trim_matches('"').to_owned()));
+            }
+        } else if in_section && let Some((key, _)) = line.split_once('=') {
+            out.push((i as u32, key.trim().trim_matches('"').to_owned()));
+        }
     }
     out
 }
@@ -284,6 +380,11 @@ impl Plugin for TaskRunners {
                 choose(inv, arg, "ignore")?;
                 Ok(None)
             }
+            "run" => {
+                let config = arg.ok_or_else(|| Error::Invalid("no task".into()))?;
+                host::start_run(config, &[], false)?;
+                Ok(None)
+            }
             _ => Err(Error::NotFound(id.into())),
         }
     }
@@ -295,6 +396,7 @@ impl Plugin for TaskRunners {
                     let projects = host::projects().unwrap_or_default();
                     if let Some(p) = projects.iter().find(|p| p.root().ok().as_deref() == c.project.as_deref()) {
                         let _ = sync(p, false);
+                        let _ = p.refresh_line_markers(None);
                     }
                 }
                 Event::Timer(id) if id == SYNC_TIMER || id == RESYNC_TIMER => {
@@ -331,7 +433,50 @@ impl RunConfigurations for TaskRunners {
     }
 }
 
-register_plugin!(TaskRunners, run_configurations);
+impl LanguageFeatures for TaskRunners {
+    /// ▶ beside each task in a config file, for tasks already in the run configurations.
+    fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
+        let mut parts = doc.path.rsplit(['/', '\\']);
+        let file = parts.next().unwrap_or_default();
+        let dir = parts.next().unwrap_or_default();
+        let Some(runner) = RUNNERS.iter().find(|r| (r.config)(file)) else { return Vec::new() };
+        let Some(root) = host::project_of(&doc.path).and_then(|p| p.root().ok()) else { return Vec::new() };
+        let ids: Vec<String> = cached(&root).iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
+        let prefix = format!("{}:", runner.id);
+        (runner.lines)(&doc.text, dir)
+            .into_iter()
+            .filter_map(|(line, task)| {
+                let exact = format!("{prefix}{task}");
+                let id = if ids.contains(&exact) {
+                    exact
+                } else {
+                    // Case (Mage) or a moon project id that isn't the folder name.
+                    let short = task.rsplit(':').next().unwrap_or(&task).to_ascii_lowercase();
+                    let mut hits = ids.iter().filter(|id| {
+                        id.starts_with(&prefix) && {
+                            let rest = id[prefix.len()..].to_ascii_lowercase();
+                            rest == short || rest.ends_with(&format!(":{short}"))
+                        }
+                    });
+                    let hit = hits.next()?.clone();
+                    if hits.next().is_some() {
+                        return None;
+                    }
+                    hit
+                };
+                Some(GutterAction {
+                    line,
+                    icon: Some("run".into()),
+                    tooltip: format!("Run {}", &id[prefix.len()..]),
+                    command: "run".into(),
+                    argument: Some(id),
+                })
+            })
+            .collect()
+    }
+}
+
+register_plugin!(TaskRunners, run_configurations, language_features);
 
 #[cfg(test)]
 mod tests {
@@ -423,5 +568,31 @@ mod tests {
         assert_eq!(plugin.run_command("refresh", &inv, None).unwrap().as_deref(), Some("0 tasks found"));
         assert!(host.project_notifications().is_empty());
         assert!(host.process_runs().is_empty());
+    }
+
+    #[test]
+    fn gutter_buttons_for_listed_tasks() {
+        let host = host();
+        let mut plugin = TaskRunners;
+        plugin.run_command("add", &host.invocation(), Some("task,mage")).unwrap();
+        let doc = |path: &str, text: &str| Document { path: path.into(), language: String::new(), version: 1, text: text.into() };
+
+        let task = plugin.gutter_actions(&doc("/p/Taskfile.yml", TASKFILE));
+        // `test` isn't in the listed tasks, so only `build` gets a button.
+        assert_eq!(task.iter().map(|a| (a.line, a.argument.clone().unwrap())).collect::<Vec<_>>(), [(3, "task:build".into())]);
+
+        let mage = plugin.gutter_actions(&doc("/p/magefile.go", "//go:build mage\npackage main\nfunc Build() error {\n\treturn nil\n}\nfunc InstallDeps() {}\nfunc helper() {}\n"));
+        let lines: Vec<_> = mage.iter().map(|a| (a.line, a.argument.clone().unwrap())).collect();
+        assert_eq!(lines, [(2, "mage:build".into()), (5, "mage:installDeps".into())]);
+    }
+
+    #[test]
+    fn parses_config_lines() {
+        assert_eq!(toml_tables("[tasks.lint]\nrun = 'x'\n[tasks]\nfmt = 'y'\n[env]\nA = '1'\n", "tasks"), [(0, "lint".into()), (3, "fmt".into())]);
+        assert_eq!((RUNNERS[4].lines)("VERSION 0.8\nbuild:\n    RUN x\ntest:\n", ""), [(1, "+build".into()), (3, "+test".into())]);
+        assert_eq!(
+            (RUNNERS[3].lines)("from invoke import task\n\n@task\ndef build_docs(c):\n    pass\n\ndef helper():\n    pass\n", ""),
+            [(3, "build-docs".into())]
+        );
     }
 }

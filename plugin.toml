@@ -1,7 +1,7 @@
 id = "xirf.task-runners"
 name = "Task Runners"
 version = "0.2.0"
-description = "Run configurations for go-task, mise, moon, Invoke, Earthly and Mage tasks."
+description = "Run configurations and gutter run buttons for go-task, mise, moon, Invoke, Earthly and Mage tasks."
 license = "MIT"
 categories = ["tools"]
 engines.openidea = "^1.24"
@@ -20,6 +20,11 @@ files = [
   "tasks.py", "Earthfile", "magefile.go",
 ]
 
+# Gutter run buttons in the runners' config files (Earthfile opens as plain text).
+[[contributes.providers]]
+kinds = ["gutter-actions"]
+languages = ["yaml", "toml", "python", "go", "plaintext"]
+
 [[contributes.commands]]
 id = "refresh"
 title = "Task Runners: Refresh Tasks"
@@ -33,4 +38,9 @@ category = "Task Runners"
 [[contributes.commands]]
 id = "ignore"
 title = "Task Runners: Ignore Detected Tasks"
+category = "Task Runners"
+
+[[contributes.commands]]
+id = "run"
+title = "Task Runners: Run Task"
 category = "Task Runners"
