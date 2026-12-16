@@ -1,0 +1,14 @@
+version: '3'
+
+tasks:
+  build:
+    desc: Build the app
+    cmds:
+      - echo "go-task build"
+  test:
+    desc: Run the tests
+    cmds:
+      - echo "go-task test"
+  greet:
+    cmds:
+      - echo "Hello, {{.NAME | default \"world\"}}"

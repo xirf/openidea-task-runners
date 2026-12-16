@@ -1,0 +1,9 @@
+[tasks.lint]
+description = "Lint the sources"
+run = "echo 'mise lint'"
+
+[tasks.format]
+run = "echo 'mise format'"
+
+[tasks]
+hello = "echo 'mise hello'"

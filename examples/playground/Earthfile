@@ -1,0 +1,8 @@
+VERSION 0.8
+FROM alpine:3.20
+
+hello:
+    RUN echo "earthly hello"
+
+build:
+    RUN echo "earthly build"

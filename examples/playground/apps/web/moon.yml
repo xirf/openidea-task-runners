@@ -1,0 +1,7 @@
+language: 'javascript'
+
+tasks:
+  dev:
+    command: 'echo moon web dev'
+  build:
+    command: 'echo moon web build'
