@@ -24,3 +24,13 @@ files = [
 id = "refresh"
 title = "Task Runners: Refresh Tasks"
 category = "Task Runners"
+
+[[contributes.commands]]
+id = "add"
+title = "Task Runners: Add Detected Tasks"
+category = "Task Runners"
+
+[[contributes.commands]]
+id = "ignore"
+title = "Task Runners: Ignore Detected Tasks"
+category = "Task Runners"
