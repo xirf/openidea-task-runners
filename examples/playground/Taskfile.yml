@@ -11,4 +11,4 @@ tasks:
       - echo "go-task test"
   greet:
     cmds:
-      - echo "Hello, {{.NAME | default \"world\"}}"
+      - 'echo "Hello, {{.NAME | default "world"}}"'

@@ -21,7 +21,8 @@ struct Runner {
     markers: &'static [&'static str],
     /// A marker counts only if it contains one of these (empty: any content).
     needles: &'static [&'static str],
-    list: &'static [&'static str],
+    /// Argument lists to try in order until one succeeds.
+    list: &'static [&'static [&'static str]],
     run: &'static [&'static str],
     /// The list command's stdout → (task, description).
     parse: fn(&str) -> Vec<(String, String)>,
@@ -40,7 +41,7 @@ const RUNNERS: &[Runner] = &[
         program: "task",
         markers: &["Taskfile.yml", "taskfile.yml", "Taskfile.yaml", "taskfile.yaml", "Taskfile.dist.yml", "Taskfile.dist.yaml"],
         needles: &[],
-        list: &["--list-all", "--json"],
+        list: &[&["--list-all", "--json"]],
         run: &[],
         parse: |s| json(s, |v| named(v["tasks"].as_array(), "name", "desc")),
         config: |f| f.to_ascii_lowercase().starts_with("taskfile") && (f.ends_with(".yml") || f.ends_with(".yaml")),
@@ -52,7 +53,7 @@ const RUNNERS: &[Runner] = &[
         program: "mise",
         markers: &["mise.toml", ".mise.toml", "mise/config.toml", ".mise/config.toml"],
         needles: &[],
-        list: &["tasks", "ls", "--json"],
+        list: &[&["tasks", "ls", "--json"]],
         run: &["run"],
         parse: |s| json(s, |v| named(v.as_array(), "name", "description")),
         config: |f| f.ends_with(".toml") && f.trim_start_matches('.').starts_with("mise") || f == "config.toml",
@@ -64,7 +65,8 @@ const RUNNERS: &[Runner] = &[
         program: "moon",
         markers: &[".moon/workspace.yml", ".moon/workspace.yaml"],
         needles: &[],
-        list: &["query", "tasks", "--json"],
+        // moon 2 always prints JSON and rejects `--json`; moon 1 needs it.
+        list: &[&["query", "tasks", "--json"], &["query", "tasks"]],
         run: &["run"],
         // {"tasks": {"<project>": {"<task>": {"target": "<project>:<task>", "description"?}}}}
         parse: |s| {
@@ -90,7 +92,7 @@ const RUNNERS: &[Runner] = &[
         program: "invoke",
         markers: &["tasks.py"],
         needles: &["from invoke", "import invoke"],
-        list: &["--list", "--list-format=json"],
+        list: &[&["--list", "--list-format=json"]],
         run: &[],
         parse: |s| json(s, |v| invoke_tasks(v, "")),
         config: |f| f == "tasks.py",
@@ -118,7 +120,7 @@ const RUNNERS: &[Runner] = &[
         program: "earthly",
         markers: &["Earthfile"],
         needles: &[],
-        list: &["ls"],
+        list: &[&["ls"]],
         run: &[],
         // One `+target` per line.
         parse: |s| s.lines().map(str::trim).filter(|l| l.starts_with('+')).map(|l| (l.to_owned(), String::new())).collect(),
@@ -140,7 +142,7 @@ const RUNNERS: &[Runner] = &[
         program: "mage",
         markers: &["magefile.go"],
         needles: &["mage"],
-        list: &["-l"],
+        list: &[&["-l"]],
         run: &[],
         // "Targets:\n  build*    Builds it.\n  test      Runs tests."
         parse: |s| {
@@ -238,14 +240,34 @@ fn toml_tables(text: &str, section: &str) -> Vec<(u32, String)> {
 
 const SYNC_TIMER: &str = "sync";
 const RESYNC_TIMER: &str = "resync";
+// Not `.moon/**`: `moon query` writes `.moon/cache`, so listing tasks would trigger itself forever.
 const WATCH: &[&str] = &[
     "**/Taskfile*.yml", "**/Taskfile*.yaml", "**/taskfile*.yml", "**/taskfile*.yaml",
     "**/mise.toml", "**/.mise.toml", "mise/**", ".mise/**", "**/mise.*.toml", "**/.mise.*.toml",
-    ".moon/**", "**/moon.yml", "**/moon.yaml", "**/tasks.py", "**/Earthfile", "magefile.go",
+    ".moon/workspace.*", ".moon/tasks.*", ".moon/tasks/**", ".moon/toolchain*.*", ".moon/extensions.*",
+    "**/moon.yml", "**/moon.yaml", "**/tasks.py", "**/Earthfile", "magefile.go",
 ];
 
+/// `configs2`: caches written before ids were made valid are listed again.
 fn cache_key(root: &str) -> String {
-    format!("configs:{root}")
+    // On Windows the configuration export gets `C:\p`, `Project::root` returns `C:/p`.
+    format!("configs2:{}", root.replace('\\', "/"))
+}
+
+/// The run configuration id of a task. The IDE accepts `[a-z0-9][a-z0-9._-]*` up to 64
+/// chars and drops the whole list over one bad id, so a name that doesn't fit gets a
+/// readable slug plus a hash of the original, which keeps `Build` and `build` apart.
+fn config_id(runner: &str, task: &str) -> String {
+    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_');
+    let plain = format!("{runner}.{task}");
+    if !task.is_empty() && plain.len() <= 64 && plain.chars().all(valid) {
+        return plain;
+    }
+    // FNV-1a: ids are saved with the user's run configurations, so they must never change.
+    let hash = task.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let slug: String =
+        task.chars().map(|c| c.to_ascii_lowercase()).map(|c| if valid(c) { c } else { '-' }).take(32).collect();
+    format!("{runner}.{}-{hash:016x}", slug.trim_matches('-'))
 }
 
 fn choice_key(root: &str, runner: &str) -> String {
@@ -265,6 +287,8 @@ struct Synced {
     tasks: usize,
     /// Runners the user added whose program isn't granted yet.
     denied: Vec<&'static str>,
+    /// Why an added runner's tasks couldn't be listed, one line per runner.
+    failed: Vec<String>,
 }
 
 /// Lists the tasks of every runner the user added, caches them and asks the IDE to
@@ -272,6 +296,7 @@ struct Synced {
 fn sync(project: &Project, ask: bool) -> Result<Synced, Error> {
     let root = project.root()?;
     let mut configs = Vec::new();
+    let mut ids = std::collections::HashSet::new();
     let mut result = Synced::default();
     let mut undecided = Vec::new();
     for r in RUNNERS.iter().filter(|r| present(project, r)) {
@@ -284,19 +309,44 @@ fn sync(project: &Project, ask: bool) -> Result<Synced, Error> {
                 continue;
             }
         }
-        let args: Vec<String> = r.list.iter().map(|a| (*a).to_owned()).collect();
-        let out = match project.run_process(r.program, &args, None) {
-            Ok(out) => out,
-            Err(Error::Denied(_)) => {
-                result.denied.push(r.program);
+        let mut out = None;
+        for args in r.list {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            match project.run_process(r.program, &args, None) {
+                Ok(o) => {
+                    let ok = o.status == Some(0);
+                    out = Some(o);
+                    if ok {
+                        break;
+                    }
+                }
+                Err(Error::Denied(_)) => {
+                    result.denied.push(r.program);
+                    break;
+                }
+                // E.g. installed only after it was allowed; the IDE's message says what to do.
+                Err(e) => {
+                    result.failed.push(format!("{}: {e}", r.label));
+                    break;
+                }
+            }
+        }
+        let Some(out) = out else { continue };
+        let tasks = (r.parse)(&out.stdout);
+        if tasks.is_empty() && out.status != Some(0) {
+            let why = out.stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("listing its tasks failed");
+            result.failed.push(format!("{}: {}", r.label, why.trim()));
+        }
+        for (name, desc) in tasks {
+            let id = config_id(r.id, &name);
+            // The IDE also drops the whole list over a duplicate id.
+            if !ids.insert(id.clone()) {
                 continue;
             }
-            // Not installed or a broken config: that runner contributes nothing.
-            Err(_) => continue,
-        };
-        for (name, desc) in (r.parse)(&out.stdout) {
             configs.push(serde_json::json!({
-                "id": format!("{}:{name}", r.id),
+                "id": id,
+                "runner": r.id,
+                "task": name,
                 "name": if desc.is_empty() { format!("{} {name}", r.program) } else { format!("{} {name} — {desc}", r.program) },
                 "program": r.program,
                 "args": r.run.iter().map(|a| (*a).to_owned()).chain([name]).collect::<Vec<_>>(),
@@ -337,6 +387,14 @@ fn choose(inv: &Invocation, arg: Option<&str>, choice: &str) -> Result<Project, 
 }
 
 fn report(project: &Project, s: Synced) -> Result<Option<String>, Error> {
+    if !s.failed.is_empty() {
+        project.notify(
+            NotificationLevel::Warning,
+            "Some tasks couldn't be listed",
+            &s.failed.join("\n"),
+            &[NotificationAction { label: "Refresh Tasks".into(), command: "refresh".into(), argument: None }],
+        )?;
+    }
     if s.denied.is_empty() {
         return Ok(Some(format!("{} tasks found", s.tasks)));
     }
@@ -441,35 +499,37 @@ impl LanguageFeatures for TaskRunners {
         let dir = parts.next().unwrap_or_default();
         let Some(runner) = RUNNERS.iter().find(|r| (r.config)(file)) else { return Vec::new() };
         let Some(root) = host::project_of(&doc.path).and_then(|p| p.root().ok()) else { return Vec::new() };
-        let ids: Vec<String> = cached(&root).iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
-        let prefix = format!("{}:", runner.id);
+        let configs = cached(&root);
+        let tasks: Vec<(&str, &str)> = configs
+            .iter()
+            .filter(|c| c["runner"] == runner.id)
+            .filter_map(|c| Some((c["task"].as_str()?, c["id"].as_str()?)))
+            .collect();
         (runner.lines)(&doc.text, dir)
             .into_iter()
-            .filter_map(|(line, task)| {
-                let exact = format!("{prefix}{task}");
-                let id = if ids.contains(&exact) {
-                    exact
-                } else {
-                    // Case (Mage) or a moon project id that isn't the folder name.
-                    let short = task.rsplit(':').next().unwrap_or(&task).to_ascii_lowercase();
-                    let mut hits = ids.iter().filter(|id| {
-                        id.starts_with(&prefix) && {
-                            let rest = id[prefix.len()..].to_ascii_lowercase();
-                            rest == short || rest.ends_with(&format!(":{short}"))
+            .filter_map(|(line, name)| {
+                let (task, id) = match tasks.iter().find(|(t, _)| *t == name) {
+                    Some(hit) => *hit,
+                    None => {
+                        // Case (Mage) or a moon project id that isn't the folder name.
+                        let short = name.rsplit(':').next().unwrap_or(&name).to_ascii_lowercase();
+                        let mut hits = tasks.iter().filter(|(t, _)| {
+                            let t = t.to_ascii_lowercase();
+                            t == short || t.ends_with(&format!(":{short}"))
+                        });
+                        let hit = *hits.next()?;
+                        if hits.next().is_some() {
+                            return None;
                         }
-                    });
-                    let hit = hits.next()?.clone();
-                    if hits.next().is_some() {
-                        return None;
+                        hit
                     }
-                    hit
                 };
                 Some(GutterAction {
                     line,
                     icon: Some("run".into()),
-                    tooltip: format!("Run {}", &id[prefix.len()..]),
+                    tooltip: format!("Run {task}"),
                     command: "run".into(),
-                    argument: Some(id),
+                    argument: Some(id.to_owned()),
                 })
             })
             .collect()
@@ -543,20 +603,77 @@ mod tests {
 
         let got: Vec<_> = plugin.configurations("/p").into_iter().map(|c| (c.id, c.program, c.args.join(" "))).collect();
         let want = [
-            ("task:build", "task", "build"),
-            ("mise:lint", "mise", "run lint"),
-            ("moon:app:test", "moon", "run app:test"),
-            ("invoke:clean", "invoke", "clean"),
-            ("invoke:docs.build", "invoke", "docs.build"),
-            ("earthly:+build", "earthly", "+build"),
-            ("earthly:+test", "earthly", "+test"),
-            ("mage:build", "mage", "build"),
-            ("mage:installDeps", "mage", "installDeps"),
+            (config_id("task", "build"), "task", "build"),
+            (config_id("mise", "lint"), "mise", "run lint"),
+            (config_id("moon", "app:test"), "moon", "run app:test"),
+            (config_id("invoke", "clean"), "invoke", "clean"),
+            (config_id("invoke", "docs.build"), "invoke", "docs.build"),
+            (config_id("earthly", "+build"), "earthly", "+build"),
+            (config_id("earthly", "+test"), "earthly", "+test"),
+            (config_id("mage", "build"), "mage", "build"),
+            (config_id("mage", "installDeps"), "mage", "installDeps"),
         ];
         assert_eq!(got.len(), want.len(), "{got:?}");
         for (w, g) in want.iter().zip(&got) {
-            assert_eq!((w.0, w.1, w.2), (g.0.as_str(), g.1.as_str(), g.2.as_str()));
+            assert_eq!((w.0.as_str(), w.1, w.2), (g.0.as_str(), g.1.as_str(), g.2.as_str()));
         }
+    }
+
+    /// The IDE's rule (`validate_item_id`); the mock host doesn't check it.
+    #[test]
+    fn config_ids_are_valid_distinct_and_stable() {
+        let long = "x".repeat(100);
+        let long2 = format!("{long}y");
+        let names = ["build", "Build", "app:test", "app-test", "app.test", "+build", "installDeps", "~:x", "構建", "", &long, &long2];
+        let ids: std::collections::HashSet<_> = names.iter().map(|n| config_id("earthly", n)).collect();
+        assert_eq!(ids.len(), names.len());
+        for id in &ids {
+            assert!(id.len() <= 64 && id.starts_with(|c: char| c.is_ascii_lowercase()), "{id}");
+            assert!(id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c)), "{id}");
+        }
+        assert_eq!(config_id("task", "build"), "task.build");
+    }
+
+    #[test]
+    fn lists_moon_2_tasks_without_the_json_flag() {
+        let host = host();
+        host.on_process("moon", |args, _| {
+            if args.iter().any(|a| a == "--json") {
+                return Ok(ProcessOutput { status: Some(2), stdout: String::new(), stderr: "unexpected argument".into() });
+            }
+            ok(r#"{"tasks":{"web":{"dev":{"target":"web:dev"}}}}"#)
+        });
+        let mut plugin = TaskRunners;
+        plugin.run_command("add", &host.invocation(), Some("moon")).unwrap();
+        let got: Vec<_> = plugin.configurations("/p").into_iter().map(|c| c.args.join(" ")).collect();
+        assert_eq!(got, ["run web:dev"]);
+    }
+
+    #[test]
+    fn finds_the_cache_with_a_windows_root() {
+        let host = host();
+        host.set_project_root(Some("C:/work/p"));
+        let mut plugin = TaskRunners;
+        plugin.run_command("add", &host.invocation(), Some("task")).unwrap();
+        assert_eq!(plugin.configurations("C:\\work\\p").len(), 1);
+    }
+
+    #[test]
+    fn says_why_a_runner_could_not_be_listed() {
+        let host = host();
+        host.on_process("mage", |_, _| Err(Error::Failed("`mage` was not found on PATH".into())));
+        host.on_process("task", |_, _| {
+            Ok(ProcessOutput { status: Some(1), stdout: String::new(), stderr: "\nbad Taskfile\n".into() })
+        });
+        TaskRunners.run_command("add", &host.invocation(), Some("task,mage")).unwrap();
+        let shown = host.project_notifications();
+        let body = &shown.iter().find(|(_, n)| n.notification.title == "Some tasks couldn't be listed").unwrap().1.notification.body;
+        assert_eq!(body, "go-task: bad Taskfile\nMage: `mage` was not found on PATH");
+    }
+
+    #[test]
+    fn does_not_watch_the_cache_moon_writes_while_listing() {
+        assert!(WATCH.iter().all(|g| !g.starts_with(".moon/*") && !g.starts_with(".moon/cache")));
     }
 
     #[test]
@@ -579,11 +696,11 @@ mod tests {
 
         let task = plugin.gutter_actions(&doc("/p/Taskfile.yml", TASKFILE));
         // `test` isn't in the listed tasks, so only `build` gets a button.
-        assert_eq!(task.iter().map(|a| (a.line, a.argument.clone().unwrap())).collect::<Vec<_>>(), [(3, "task:build".into())]);
+        assert_eq!(task.iter().map(|a| (a.line, a.argument.clone().unwrap())).collect::<Vec<_>>(), [(3, "task.build".into())]);
 
         let mage = plugin.gutter_actions(&doc("/p/magefile.go", "//go:build mage\npackage main\nfunc Build() error {\n\treturn nil\n}\nfunc InstallDeps() {}\nfunc helper() {}\n"));
         let lines: Vec<_> = mage.iter().map(|a| (a.line, a.argument.clone().unwrap())).collect();
-        assert_eq!(lines, [(2, "mage:build".into()), (5, "mage:installDeps".into())]);
+        assert_eq!(lines, [(2, "mage.build".into()), (5, config_id("mage", "installDeps"))]);
     }
 
     #[test]
