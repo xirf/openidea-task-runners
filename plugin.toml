@@ -1,6 +1,6 @@
 id = "xirf.task-runners"
 name = "Task Runners"
-version = "0.2.0"
+version = "0.2.1"
 description = "Run configurations and gutter run buttons for go-task, mise, moon, Invoke, Earthly and Mage tasks."
 license = "MIT"
 categories = ["tools"]
