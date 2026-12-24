@@ -24,12 +24,40 @@ struct Runner {
     /// Argument lists to try in order until one succeeds.
     list: &'static [&'static [&'static str]],
     run: &'static [&'static str],
-    /// The list command's stdout → (task, description).
-    parse: fn(&str) -> Vec<(String, String)>,
+    /// The list command's stdout → tasks, including source locations when available.
+    parse: fn(&str) -> Vec<ListedTask>,
     /// Is this file name one of its config files (for gutter buttons)?
     config: fn(&str) -> bool,
     /// A config file's text and folder name → (0-based line, task) for gutter buttons.
     lines: fn(&str, &str) -> Vec<(u32, String)>,
+}
+
+struct ListedTask {
+    name: String,
+    desc: String,
+    /// (Taskfile path, zero-based line) as reported by go-task.
+    location: Option<(String, u32)>,
+}
+
+fn plain(tasks: Vec<(String, String)>) -> Vec<ListedTask> {
+    tasks.into_iter().map(|(name, desc)| ListedTask { name, desc, location: None }).collect()
+}
+
+fn go_tasks(s: &str) -> Vec<ListedTask> {
+    json(s, |v| {
+        v["tasks"].as_array().into_iter().flatten().filter_map(|t| {
+            // Recent Task versions use name for the display label and task for the command.
+            // Older versions emit just name.
+            let name = t["task"].as_str().or_else(|| t["name"].as_str())?.to_owned();
+            let desc = t["desc"].as_str().unwrap_or_default().to_owned();
+            let location = (|| {
+                let path = t["location"]["taskfile"].as_str().filter(|p| !p.is_empty())?;
+                let line = u32::try_from(t["location"]["line"].as_u64()?).ok()?.checked_sub(1)?;
+                Some((path.to_owned(), line))
+            })();
+            Some(ListedTask { name, desc, location })
+        }).collect()
+    })
 }
 
 // ponytail: one row per runner; adding a runner is a row here plus its markers and
@@ -43,7 +71,7 @@ const RUNNERS: &[Runner] = &[
         needles: &[],
         list: &[&["--list-all", "--json"]],
         run: &[],
-        parse: |s| json(s, |v| named(v["tasks"].as_array(), "name", "desc")),
+        parse: go_tasks,
         config: |f| f.to_ascii_lowercase().starts_with("taskfile") && (f.ends_with(".yml") || f.ends_with(".yaml")),
         lines: |t, _| yaml_children(t, "tasks"),
     },
@@ -55,7 +83,7 @@ const RUNNERS: &[Runner] = &[
         needles: &[],
         list: &[&["tasks", "ls", "--json"]],
         run: &["run"],
-        parse: |s| json(s, |v| named(v.as_array(), "name", "description")),
+        parse: |s| plain(json(s, |v| named(v.as_array(), "name", "description"))),
         config: |f| f.ends_with(".toml") && f.trim_start_matches('.').starts_with("mise") || f == "config.toml",
         lines: |t, _| toml_tables(t, "tasks"),
     },
@@ -70,7 +98,7 @@ const RUNNERS: &[Runner] = &[
         run: &["run"],
         // {"tasks": {"<project>": {"<task>": {"target": "<project>:<task>", "description"?}}}}
         parse: |s| {
-            json(s, |v| {
+            plain(json(s, |v| {
                 let Some(projects) = v["tasks"].as_object() else { return Vec::new() };
                 projects
                     .iter()
@@ -80,7 +108,7 @@ const RUNNERS: &[Runner] = &[
                         (target, t["description"].as_str().unwrap_or_default().to_owned())
                     })
                     .collect()
-            })
+            }))
         },
         config: |f| f == "moon.yml" || f == "moon.yaml",
         // A project's id defaults to its folder name; `gutter_actions` falls back to a unique `:<task>`.
@@ -94,7 +122,7 @@ const RUNNERS: &[Runner] = &[
         needles: &["from invoke", "import invoke"],
         list: &[&["--list", "--list-format=json"]],
         run: &[],
-        parse: |s| json(s, |v| invoke_tasks(v, "")),
+        parse: |s| plain(json(s, |v| invoke_tasks(v, ""))),
         config: |f| f == "tasks.py",
         // Invoke names `def build_docs` as `build-docs`.
         lines: |t, _| {
@@ -123,7 +151,7 @@ const RUNNERS: &[Runner] = &[
         list: &[&["ls"]],
         run: &[],
         // One `+target` per line.
-        parse: |s| s.lines().map(str::trim).filter(|l| l.starts_with('+')).map(|l| (l.to_owned(), String::new())).collect(),
+        parse: |s| plain(s.lines().map(str::trim).filter(|l| l.starts_with('+')).map(|l| (l.to_owned(), String::new())).collect()),
         config: |f| f == "Earthfile",
         lines: |t, _| {
             t.lines()
@@ -146,7 +174,7 @@ const RUNNERS: &[Runner] = &[
         run: &[],
         // "Targets:\n  build*    Builds it.\n  test      Runs tests."
         parse: |s| {
-            s.lines()
+            plain(s.lines()
                 .skip_while(|l| !l.starts_with("Targets:"))
                 .skip(1)
                 .filter(|l| l.starts_with(' '))
@@ -154,7 +182,7 @@ const RUNNERS: &[Runner] = &[
                     let (name, desc) = l.trim().split_once(char::is_whitespace).unwrap_or((l.trim(), ""));
                     Some((name.trim_end_matches('*').to_owned(), desc.trim().to_owned()))
                 })
-                .collect()
+                .collect())
         },
         config: |f| f == "magefile.go",
         lines: |t, _| {
@@ -171,7 +199,7 @@ const RUNNERS: &[Runner] = &[
     },
 ];
 
-fn json(s: &str, f: impl Fn(&Value) -> Vec<(String, String)>) -> Vec<(String, String)> {
+fn json<T>(s: &str, f: impl Fn(&Value) -> Vec<T>) -> Vec<T> {
     serde_json::from_str(s).map(|v| f(&v)).unwrap_or_default()
 }
 
@@ -206,18 +234,40 @@ fn yaml_children(text: &str, section: &str) -> Vec<(u32, String)> {
         }
         let depth = line.len() - line.trim_start().len();
         if depth == 0 {
-            inside = line.trim_end() == format!("{section}:");
+            inside = yaml_key(line).as_deref() == Some(section);
             indent = None;
             continue;
         }
         if !inside || *indent.get_or_insert(depth) != depth || line.trim_start().starts_with('-') {
             continue;
         }
-        if let Some((key, _)) = line.trim().split_once(':') {
-            out.push((i as u32, key.trim_matches(['"', '\'']).to_owned()));
+        if let Some(key) = yaml_key(line.trim()) {
+            out.push((i as u32, key));
         }
     }
     out
+}
+
+/// The colon separating a YAML key and value may follow a name containing colons.
+fn yaml_key(line: &str) -> Option<String> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quote == Some('"') && c == '\\' {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if i == 0 && matches!(c, '"' | '\'') {
+            quote = Some(c);
+        } else if quote.is_none() && c == ':' && (i + 1 == line.len() || line[i + 1..].starts_with(char::is_whitespace)) {
+            return Some(line[..i].trim().trim_matches(['"', '\'']).to_owned());
+        }
+    }
+    None
 }
 
 /// `[section.name]` tables, and `name = …` keys directly under `[section]`, in TOML.
@@ -242,16 +292,58 @@ const SYNC_TIMER: &str = "sync";
 const RESYNC_TIMER: &str = "resync";
 // Not `.moon/**`: `moon query` writes `.moon/cache`, so listing tasks would trigger itself forever.
 const WATCH: &[&str] = &[
-    "**/Taskfile*.yml", "**/Taskfile*.yaml", "**/taskfile*.yml", "**/taskfile*.yaml",
+    "**/*.yml", "**/*.yaml", // Included Taskfiles need not start with Taskfile.
     "**/mise.toml", "**/.mise.toml", "mise/**", ".mise/**", "**/mise.*.toml", "**/.mise.*.toml",
     ".moon/workspace.*", ".moon/tasks.*", ".moon/tasks/**", ".moon/toolchain*.*", ".moon/extensions.*",
-    "**/moon.yml", "**/moon.yaml", "**/tasks.py", "**/Earthfile", "magefile.go",
+    "**/tasks.py", "**/Earthfile", "magefile.go",
 ];
 
-/// `configs2`: caches written before ids were made valid are listed again.
+/// `configs3`: refresh old caches to get Taskfile source locations.
 fn cache_key(root: &str) -> String {
     // On Windows the configuration export gets `C:\p`, `Project::root` returns `C:/p`.
-    format!("configs2:{}", root.replace('\\', "/"))
+    format!("configs3:{}", root.replace('\\', "/"))
+}
+
+/// Task reports native paths; the host uses slash-separated IPC paths.
+fn path_key(root: &str, path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let absolute = path.starts_with('/') || path.as_bytes().get(1) == Some(&b':');
+    let joined = if absolute { path } else { format!("{}/{path}", root.replace('\\', "/").trim_end_matches('/')) };
+    let mut parts: Vec<&str> = Vec::new();
+    for p in joined.split('/') {
+        match p {
+            "." => {}
+            ".." if parts.last().is_some_and(|p| !p.is_empty() && !p.ends_with(':')) => { parts.pop(); }
+            ".." => {}
+            _ => parts.push(p),
+        }
+    }
+    let result = parts.join("/");
+    if result.as_bytes().get(1) == Some(&b':') || result.starts_with("//") {
+        result.to_ascii_lowercase()
+    } else {
+        result
+    }
+}
+
+fn is_task_source(config: &Value, path: &str) -> bool {
+    config["runner"] == "task" && config["source"]["path"].as_str() == Some(path)
+}
+
+/// Broad YAML watches catch arbitrary include filenames, but must not re-list every
+/// runner on unrelated YAML edits (in particular files written by moon itself).
+fn relevant_change(root: &str, configs: &[Value], path: &str) -> bool {
+    let path = path_key(root, path);
+    let file = path.rsplit('/').next().unwrap_or_default();
+    if !file.ends_with(".yml") && !file.ends_with(".yaml") {
+        return true; // Non-YAML events still match the original WATCH globs.
+    }
+    let root = path_key(root, root).trim_end_matches('/').to_owned();
+    let relative = path.strip_prefix(&format!("{root}/")).unwrap_or(&path);
+    (RUNNERS[0].config)(file) || (RUNNERS[2].config)(file)
+        || ["mise/", ".mise/", ".moon/tasks/", ".moon/workspace.", ".moon/tasks.", ".moon/toolchain", ".moon/extensions."]
+            .iter().any(|prefix| relative.starts_with(prefix))
+        || configs.iter().any(|c| is_task_source(c, &path))
 }
 
 /// The run configuration id of a task. The IDE accepts `[a-z0-9][a-z0-9._-]*` up to 64
@@ -337,7 +429,8 @@ fn sync(project: &Project, ask: bool) -> Result<Synced, Error> {
             let why = out.stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("listing its tasks failed");
             result.failed.push(format!("{}: {}", r.label, why.trim()));
         }
-        for (name, desc) in tasks {
+        for ListedTask { name, desc, location } in tasks {
+            let source = location.map(|(path, line)| serde_json::json!({ "path": path_key(&root, &path), "line": line }));
             let id = config_id(r.id, &name);
             // The IDE also drops the whole list over a duplicate id.
             if !ids.insert(id.clone()) {
@@ -347,6 +440,7 @@ fn sync(project: &Project, ask: bool) -> Result<Synced, Error> {
                 "id": id,
                 "runner": r.id,
                 "task": name,
+                "source": source,
                 "name": if desc.is_empty() { format!("{} {name}", r.program) } else { format!("{} {name} — {desc}", r.program) },
                 "program": r.program,
                 "args": r.run.iter().map(|a| (*a).to_owned()).chain([name]).collect::<Vec<_>>(),
@@ -356,6 +450,7 @@ fn sync(project: &Project, ask: bool) -> Result<Synced, Error> {
     result.tasks = configs.len();
     host::storage::set(&cache_key(&root), &Value::Array(configs).to_string())?;
     host::refresh_run_configurations(Some(project))?;
+    let _ = project.refresh_line_markers(None);
     if !undecided.is_empty() {
         let ids = undecided.iter().map(|r| r.id).collect::<Vec<_>>().join(",");
         let labels = undecided.iter().map(|r| r.label).collect::<Vec<_>>().join(", ");
@@ -452,9 +547,13 @@ impl Plugin for TaskRunners {
             match event {
                 Event::FilesChanged(c) => {
                     let projects = host::projects().unwrap_or_default();
-                    if let Some(p) = projects.iter().find(|p| p.root().ok().as_deref() == c.project.as_deref()) {
-                        let _ = sync(p, false);
-                        let _ = p.refresh_line_markers(None);
+                    if let Some(p) = projects.iter().find(|p| p.root().is_ok_and(|r| c.project.as_deref().is_some_and(|other| path_key(&r, other) == path_key(&r, &r)))) {
+                        if let Ok(root) = p.root() {
+                            let configs = cached(&root);
+                            if c.created.iter().chain(&c.modified).chain(&c.removed).any(|path| relevant_change(&root, &configs, path)) {
+                                let _ = sync(p, false);
+                            }
+                        }
                     }
                 }
                 Event::Timer(id) if id == SYNC_TIMER || id == RESYNC_TIMER => {
@@ -491,15 +590,52 @@ impl RunConfigurations for TaskRunners {
     }
 }
 
+/// Match go-task's actual source file AND line, rather than guessing from a
+/// Taskfile-like name or a task's suffix. The text check prevents a stale
+/// location after editing from putting the button beside an unrelated key.
+fn task_gutter_actions(root: &str, doc: &Document, configs: &[Value]) -> Vec<GutterAction> {
+    let path = path_key(root, &doc.path);
+    let root_file = RUNNERS[0].markers.iter().any(|file| path_key(root, file) == path);
+    if !configs.iter().any(|c| is_task_source(c, &path) || (root_file && c["runner"] == "task" && c["source"].is_null())) {
+        return Vec::new();
+    }
+    let lines = yaml_children(&doc.text, "tasks");
+    configs.iter().filter(|c| c["runner"] == "task").filter_map(|c| {
+        let task = c["task"].as_str()?;
+        let id = c["id"].as_str()?;
+        let line = if c["source"].is_null() {
+            // Old Task JSON has no location. Only the exact root task is safe to match.
+            if !root_file { return None; }
+            lines.iter().find(|(_, name)| name == task)?.0
+        } else {
+            if !is_task_source(c, &path) { return None; }
+            let line = u32::try_from(c["source"]["line"].as_u64()?).ok()?;
+            lines.iter().find(|(l, name)| *l == line && (task == name || task.strip_suffix(name).is_some_and(|prefix| prefix.ends_with(':'))))?;
+            line
+        };
+        Some(GutterAction {
+            line,
+            icon: Some("run".into()),
+            tooltip: format!("Run {task}"),
+            command: "run".into(),
+            argument: Some(id.to_owned()),
+        })
+    }).collect()
+}
+
 impl LanguageFeatures for TaskRunners {
     /// ▶ beside each task in a config file, for tasks already in the run configurations.
     fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
         let mut parts = doc.path.rsplit(['/', '\\']);
         let file = parts.next().unwrap_or_default();
         let dir = parts.next().unwrap_or_default();
-        let Some(runner) = RUNNERS.iter().find(|r| (r.config)(file)) else { return Vec::new() };
         let Some(root) = host::project_of(&doc.path).and_then(|p| p.root().ok()) else { return Vec::new() };
         let configs = cached(&root);
+        let task_actions = task_gutter_actions(&root, doc, &configs);
+        if !task_actions.is_empty() {
+            return task_actions;
+        }
+        let Some(runner) = RUNNERS.iter().find(|r| r.id != "task" && (r.config)(file)) else { return Vec::new() };
         let tasks: Vec<(&str, &str)> = configs
             .iter()
             .filter(|c| c["runner"] == runner.id)
@@ -701,6 +837,108 @@ mod tests {
         let mage = plugin.gutter_actions(&doc("/p/magefile.go", "//go:build mage\npackage main\nfunc Build() error {\n\treturn nil\n}\nfunc InstallDeps() {}\nfunc helper() {}\n"));
         let lines: Vec<_> = mage.iter().map(|a| (a.line, a.argument.clone().unwrap())).collect();
         assert_eq!(lines, [(2, "mage.build".into()), (5, config_id("mage", "installDeps"))]);
+    }
+
+    const INCLUDED_ROOT: &str = include_str!("../examples/taskfile-includes/Taskfile.yml");
+    const INCLUDED_TOOLS: &str = include_str!("../examples/taskfile-includes/Tasks1.yml");
+    const INCLUDED_OTHER: &str = include_str!("../examples/taskfile-includes/nested/Taskfile_1.yml");
+    const UNRELATED: &str = include_str!("../examples/taskfile-includes/unrelated.yml");
+
+    fn included_json(root: &str) -> String {
+        serde_json::json!({"tasks": [
+            {"name": "build", "task": "build", "location": {"taskfile": format!("{root}/Taskfile.yml"), "line": 8}},
+            {"name": "other:build", "task": "other:build", "location": {"taskfile": "nested/Taskfile_1.yml", "line": 4}},
+            {"name": "Tool build", "task": "tools:build", "location": {"taskfile": format!("{root}/Tasks1.yml"), "line": 4}},
+            {"name": "tools:lint:fast", "task": "tools:lint:fast", "location": {"taskfile": format!("{root}/./Tasks1.yml"), "line": 7}}
+        ]}).to_string()
+    }
+
+    fn assert_include_mapping(root: &str, stdout: String) {
+        let host = host();
+        host.set_project_root(Some(root));
+        host.add_file("Taskfile.yml", INCLUDED_ROOT);
+        host.on_process("task", move |_, _| ok(&stdout));
+        let mut plugin = TaskRunners;
+        let inv = host.invocation();
+        assert_eq!(plugin.run_command("add", &inv, Some("task")).unwrap().as_deref(), Some("4 tasks found"));
+        let configs = plugin.configurations(root);
+        for task in ["build", "tools:build", "tools:lint:fast", "other:build"] {
+            assert!(configs.iter().any(|c| c.id == config_id("task", task) && c.args == [task]));
+        }
+        let mut buttons = |file: &str, text: &str| {
+            let doc = Document {
+                path: format!("{root}/{file}"), text: text.into(), language: "yaml".into(), version: 1
+            };
+            let mut buttons = plugin.gutter_actions(&doc).iter().map(|a| (a.line, a.argument.clone().unwrap())).collect::<Vec<_>>();
+            buttons.sort();
+            buttons
+        };
+        assert_eq!(buttons("Taskfile.yml", INCLUDED_ROOT), [(7, config_id("task", "build"))]);
+        assert_eq!(buttons("Tasks1.yml", INCLUDED_TOOLS), [
+            (3, config_id("task", "tools:build")), (6, config_id("task", "tools:lint:fast"))
+        ]);
+        assert_eq!(buttons("nested/Taskfile_1.yml", INCLUDED_OTHER), [(3, config_id("task", "other:build"))]);
+        assert!(buttons("unrelated.yml", UNRELATED).is_empty());
+        // A Taskfile-shaped but unlisted file must not inherit the root's build button.
+        assert!(buttons("Taskfile_unrelated.yml", UNRELATED).is_empty());
+        assert!(buttons("Tasks1.yml", &format!("\n{INCLUDED_TOOLS}")).is_empty());
+    }
+
+    #[test]
+    fn included_tasks_use_source_file_line_and_command_key() {
+        assert_include_mapping("/p", included_json("/p"));
+    }
+
+    #[test]
+    fn refreshes_included_files_but_not_unrelated_yaml_or_moon_cache() {
+        let host = host();
+        host.add_file("Taskfile.yml", INCLUDED_ROOT);
+        let stdout = included_json("/p");
+        host.on_process("task", move |_, _| ok(&stdout));
+        let mut plugin = TaskRunners;
+        let inv = host.invocation();
+        plugin.run_command("add", &inv, Some("task")).unwrap();
+        let event = |path: &str| Event::FilesChanged(openidea_plugin::FilesChanged {
+            project: Some("/p".into()), modified: vec![path.into()], ..Default::default()
+        });
+        let before = host.process_runs().len();
+        plugin.handle_events(&[event("/p/unrelated.yml"), event("/p/.moon/cache/state.yaml")], &inv);
+        assert_eq!(host.process_runs().len(), before);
+        let refreshed = included_json("/p").replace("\"line\":4", "\"line\":5");
+        host.on_process("task", move |_, _| ok(&refreshed));
+        plugin.handle_events(&[event("/p/Tasks1.yml")], &inv);
+        assert_eq!(host.process_runs().len(), before + 1);
+        let doc = Document { path: "/p/Tasks1.yml".into(), text: INCLUDED_TOOLS.replace("tasks:\n", "tasks:\n  # moved\n"), language: "yaml".into(), version: 2 };
+        let buttons = plugin.gutter_actions(&doc);
+        assert!(buttons.iter().any(|a| a.line == 4 && a.argument.as_deref() == Some(&config_id("task", "tools:build"))));
+        assert!(!host.line_marker_refreshes().is_empty());
+    }
+
+    #[test]
+    fn task_locations_support_legacy_json_and_windows_paths() {
+        let entries = go_tasks(r#"{"tasks":[{"name":"tools:build","location":{"taskfile":"C:\\Work\\p\\Tasks1.yml","line":4}},{"name":"old"}]}"#);
+        assert_eq!(entries[0].name, "tools:build");
+        assert_eq!(entries[0].location.as_ref().unwrap().1, 3);
+        assert!(entries[1].location.is_none());
+        assert_eq!(path_key("C:/Work/P", r"C:\Work\p\Tasks1.yml"), path_key("C:/Work/P", "./Tasks1.yml"));
+        assert_ne!(path_key("/p", "Tasks1.yml"), path_key("/p", "tasks1.yml"));
+    }
+
+    /// Optional regression against the real runner's JSON and harmless commands,
+    /// not a desktop IDE test. Run with cargo test real_go_task_fixture -- --ignored.
+    #[test]
+    #[ignore = "requires go-task on PATH"]
+    fn real_go_task_fixture() {
+        use std::process::Command;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/taskfile-includes");
+        let output = Command::new("task").current_dir(&root).args(["--list-all", "--json"]).output().unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_include_mapping(root.to_str().unwrap(), String::from_utf8(output.stdout).unwrap());
+        for (task, expected) in [("build", "root-build"), ("tools:build", "tools-build"), ("tools:lint:fast", "tools-lint"), ("other:build", "other-build")] {
+            let output = Command::new("task").current_dir(&root).arg(task).output().unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        }
     }
 
     #[test]

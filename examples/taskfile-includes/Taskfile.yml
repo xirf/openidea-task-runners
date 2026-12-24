@@ -1,0 +1,9 @@
+version: '3'
+
+includes:
+  tools: Tasks1.yml
+  other: nested/Taskfile_1.yml
+
+tasks:
+  build:
+    cmds: [echo root-build]

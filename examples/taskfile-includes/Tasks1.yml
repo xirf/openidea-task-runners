@@ -1,0 +1,8 @@
+version: '3'
+
+tasks:
+  build:
+    label: Tool build
+    cmds: [echo tools-build]
+  lint:fast:
+    cmds: [echo tools-lint]
